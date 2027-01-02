@@ -299,6 +299,29 @@ int run_case(int layers) {
         failures += !bitwise(big_vid_res, big_vid_str);
         resident.detach();
         streamed.detach();
+        // Chunk-size invariance: small chunks (128, forcing Split-K if unpinned), odd chunks/tails (388 -> tail 356),
+        // and tiny tails (3068 -> tail 4) must match default 2048-row chunking bit-for-bit on still and video inputs.
+        for (int cr : {128, 388, 3068}) {
+            resident.set_chunk_rows(cr);
+            const size_t need = resident.arena_bytes(big_tokens);
+            DeviceBuffer dc;
+            if (!dc.allocate(need) || !resident.attach(dc.p, need, big_tokens, err)) {
+                std::printf("chunk_rows=%d attach failed: %s\n", cr, err.c_str());
+                return 2;
+            }
+            std::vector<float> out_still, out_vid;
+            if (!resident.encode(big_in, big_canvas, out_still) || !resident.encode(big_vid, big_canvas, out_vid)) return 2;
+            if (!bitwise(big_res, out_still)) {
+                std::printf("FAIL: chunk_rows=%d still differs from default 2048\n", cr);
+                ++failures;
+            }
+            if (!bitwise(big_vid_res, out_vid)) {
+                std::printf("FAIL: chunk_rows=%d video differs from default 2048\n", cr);
+                ++failures;
+            }
+            resident.detach();
+        }
+        resident.set_chunk_rows(0);
     }
     return failures ? 1 : 0;
 }

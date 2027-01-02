@@ -47,6 +47,8 @@ public:
     bool weights_pinned() const;
     /// Test hook: makes the next `stage` with `pinned` see the driver refuse page-locked memory.
     void set_fail_pinned_weights(bool fail);
+    /// Test hook: overrides the Qwen/Hy4 row chunk size (0 restores the default). Must be called before `attach`/`init`.
+    void set_chunk_rows(int rows);
     size_t arena_bytes(int max_tokens) const;
     size_t resident_arena_bytes(int max_tokens) const;
     bool attach(void* arena, size_t bytes, int max_tokens, std::string& err);

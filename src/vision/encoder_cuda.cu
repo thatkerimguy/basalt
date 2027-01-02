@@ -5,6 +5,7 @@
 #include "basalt/log.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 
+#include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -17,6 +18,7 @@
 #include <cstring>
 
 #include "basalt/vision/preprocess.hpp"
+#include "encoder_gemm_lt.cuh"
 #include "encoder_weights.hpp"
 #include "hy4_weights.hpp"
 #include "vision_kernels.cuh"
@@ -131,6 +133,10 @@ struct CudaEncoder::Impl {
     float *stdb = nullptr, *stds = nullptr;
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
+    cublasLtHandle_t lt = nullptr;
+    void* blas_ws = nullptr;
+    size_t blas_ws_bytes = 0;
+    int chunk_rows = kQwenChunkRows;
     int device = -1;
     std::string err;
     // weight image
@@ -183,6 +189,7 @@ struct CudaEncoder::Impl {
             own = nullptr;
         }
         release_image();
+        if (lt) cublasLtDestroy(lt);
         if (blas) cublasDestroy(blas);
         if (stream) cudaStreamDestroy(stream);
         if (copy_stream) cudaStreamDestroy(copy_stream);
@@ -253,7 +260,7 @@ struct CudaEncoder::Impl {
         // After post-norm the merger can reuse x for its full products. Hy4 inserts
         // newline rows into a separate output, so its second product must fit x too.
         const size_t x_elems = hy4 ? std::max(N * E, N / 4 * proj) : N * E;
-        const size_t C = std::min<size_t>(N, kQwenChunkRows);
+        const size_t C = std::min<size_t>(N, (size_t) chunk_rows);
         const size_t gcols = std::max<size_t>(3 * E, F);
         const size_t acols = std::max<size_t>((size_t) E, (size_t) F);
         const size_t act_elems = std::max<size_t>(C * acols, N * (size_t) E);
@@ -264,13 +271,27 @@ struct CudaEncoder::Impl {
     }
 
     // Y[M][N] = X[M][K] . W[N][K]^T
-    bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
+    bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K, bool pinned = false) {
+        if (pinned && lt && blas_ws) {
+            cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+            if (detail::vis_lt_gemm(device, lt, CUDA_R_16BF, W, X, Y, M, N, K, blas_ws, blas_ws_bytes, stream, st)) {
+                CB(st);
+                return true;
+            }
+        }
         const float one = 1.f, zero = 0.f;
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
     }
-    bool gemm_f32(const float* X, const float* W, float* Y, int M, int N, int K) {
+    bool gemm_f32(const float* X, const float* W, float* Y, int M, int N, int K, bool pinned = false) {
+        if (pinned && lt && blas_ws) {
+            cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+            if (detail::vis_lt_gemm(device, lt, CUDA_R_32F, W, X, Y, M, N, K, blas_ws, blas_ws_bytes, stream, st)) {
+                CB(st);
+                return true;
+            }
+        }
         const float one = 1.f, zero = 0.f;
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_32F, K, X, CUDA_R_32F, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
@@ -278,7 +299,7 @@ struct CudaEncoder::Impl {
     }
 
     bool create(std::string& e) {
-        if (stream && blas) return true;
+        if (stream && blas && lt) return true;
         int dev = -1;
         if (cudaGetDevice(&dev) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -286,12 +307,13 @@ struct CudaEncoder::Impl {
             return false;
         }
         if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess || cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
-            cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS ||
+            cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS || cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS ||
             cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&copied[0], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&copied[1], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming) != cudaSuccess) {
+            if (lt) { cublasLtDestroy(lt); lt = nullptr; }
             if (blas) { cublasDestroy(blas); blas = nullptr; }
             if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
             if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
@@ -343,6 +365,8 @@ struct CudaEncoder::Impl {
                     }
                     self->arena = nullptr;
                     self->arena_size = 0;
+                    self->blas_ws = nullptr;
+                    self->blas_ws_bytes = 0;
                     self->nmax = 0;
                     self->layerwise = false;
                 }
@@ -381,6 +405,8 @@ struct CudaEncoder::Impl {
         qh = (__half*) next(w.q); kh = (__half*) next(w.k); vh = (__half*) next(w.v);
         d_out = w.out ? (float*) next(w.out) : x;
         uint8_t* ws = next(w.blas);
+        blas_ws = ws;
+        blas_ws_bytes = w.blas;
         CB(cublasSetWorkspace(blas, ws, w.blas));
         CK(cudaMemcpyAsync(arena, image, (pool || layerwise) ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
         // the padding columns of q, k, v stay zero for good: the kernels write columns 0..71 only
@@ -399,6 +425,8 @@ struct CudaEncoder::Impl {
         if (stream) cudaStreamSynchronize(stream);
         arena = nullptr;
         arena_size = 0;
+        blas_ws = nullptr;
+        blas_ws_bytes = 0;
         nmax = 0;
         layerwise = false;
     }
@@ -469,13 +497,15 @@ struct CudaEncoder::Impl {
             return true;
         };
         // a video group's rows are twice as wide: they go to the FFN buffer, which is free until the first layer
+        const int chunk = chunk_rows;
+        const bool chunked = n > chunk;
         float* in = pair ? g : d_patches;
         const int patch_cols = pair ? 1536 : 768;
-        for (int r0 = 0; r0 < n; r0 += kQwenChunkRows) {
-            const int c = std::min(kQwenChunkRows, n - r0);
+        for (int r0 = 0; r0 < n; r0 += chunk) {
+            const int c = std::min(chunk, n - r0);
             CK(cudaMemcpyAsync(in, patches.data() + (size_t) r0 * patch_cols, (size_t) c * patch_cols * 4,
                                cudaMemcpyHostToDevice, stream));
-            if (!gemm_f32(in, pair ? wpatch2 : wpatch, x + (size_t) r0 * E, c, E, patch_cols)) return false;
+            if (!gemm_f32(in, pair ? wpatch2 : wpatch, x + (size_t) r0 * E, c, E, patch_cols, chunked)) return false;
         }
         if (hy4) launch_embed_finish_interp(x, bpatch, pos, n, gx, gy, edge, stream);
         else launch_embed_finish(x, bpatch, pos, n, gx, gy, stream);
@@ -498,27 +528,27 @@ struct CudaEncoder::Impl {
             basalt::core::progress_beat();
             if (layerwise) CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
             const Layer& y = L[layerwise ? (l & 1) : l];
-            for (int r0 = 0; r0 < n; r0 += kQwenChunkRows) {
-                const int c = std::min(kQwenChunkRows, n - r0);
+            for (int r0 = 0; r0 < n; r0 += chunk) {
+                const int c = std::min(chunk, n - r0);
                 launch_layernorm(x + (size_t) r0 * E, y.ln1w, y.ln1b, act, c, E, eps, stream);
-                if (!gemm_bf16(act, y.wqkv, g, c, 3 * E, E)) return false;
+                if (!gemm_bf16(act, y.wqkv, g, c, 3 * E, E, chunked)) return false;
                 if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, r0, c, stream);
                 else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, r0, c, stream);
             }
             launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
-            for (int r0 = 0; r0 < n; r0 += kQwenChunkRows) {
-                const int c = std::min(kQwenChunkRows, n - r0);
-                if (!gemm_bf16(act + (size_t) r0 * E, y.wo, g, c, E, E)) return false;
+            for (int r0 = 0; r0 < n; r0 += chunk) {
+                const int c = std::min(chunk, n - r0);
+                if (!gemm_bf16(act + (size_t) r0 * E, y.wo, g, c, E, E, chunked)) return false;
                 launch_bias_residual(x + (size_t) r0 * E, g, y.bo, c, E, stream);
             }
             if (!host_tap("ffn_inp." + std::to_string(l), x, (size_t) n * E, false)) return false;
-            for (int r0 = 0; r0 < n; r0 += kQwenChunkRows) {
-                const int c = std::min(kQwenChunkRows, n - r0);
+            for (int r0 = 0; r0 < n; r0 += chunk) {
+                const int c = std::min(chunk, n - r0);
                 float* xr = x + (size_t) r0 * E;
                 launch_layernorm(xr, y.ln2w, y.ln2b, act, c, E, eps, stream);
-                if (!gemm_bf16(act, y.wup, g, c, F, E)) return false;
+                if (!gemm_bf16(act, y.wup, g, c, F, E, chunked)) return false;
                 launch_bias_gelu(g, y.bup, act, c, F, stream);
-                if (!gemm_bf16(act, y.wdown, g, c, E, F)) return false;
+                if (!gemm_bf16(act, y.wdown, g, c, E, F, chunked)) return false;
                 launch_bias_residual(xr, g, y.bdown, c, E, stream);
             }
             if (layerwise) {
@@ -709,7 +739,7 @@ bool CudaEncoder::share_stage(const CudaEncoder& source, std::string& err) { ret
 bool CudaEncoder::shares_stage_with(const CudaEncoder& source) const {
     return impl_->image_owner && impl_->image_owner == source.impl_->image_owner;
 }
-bool CudaEncoder::device_created() const { return impl_->stream != nullptr && impl_->blas != nullptr; }
+bool CudaEncoder::device_created() const { return impl_->stream != nullptr && impl_->blas != nullptr && impl_->lt != nullptr; }
 
 bool CudaEncoder::init(const Mmproj& mp, int max_tokens, std::string& err) {
     if (impl_->init(mp, max_tokens, err)) return true;
@@ -737,6 +767,7 @@ bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
 size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
 bool CudaEncoder::weights_pinned() const { return impl_->image_pinned; }
 void CudaEncoder::set_fail_pinned_weights(bool fail) { impl_->fail_pinned_weights = fail; }
+void CudaEncoder::set_chunk_rows(int rows) { impl_->chunk_rows = rows > 0 ? rows : kQwenChunkRows; }
 size_t CudaEncoder::arena_bytes(int max_tokens) const { return impl_->arena_bytes(max_tokens); }
 size_t CudaEncoder::resident_arena_bytes(int max_tokens) const { return impl_->resident_arena_bytes(max_tokens); }
 bool CudaEncoder::attach(void* arena, size_t bytes, int max_tokens, std::string& err) {
